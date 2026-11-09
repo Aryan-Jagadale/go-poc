@@ -344,6 +344,7 @@ func TestPay_DuplicatesChargeOnce(t *testing.T) {
 	checkNoLeak(t)
 	b := &fakeBank{delay: always(50 * time.Millisecond)}
 	p := newTestProcessor(b, 10)
+	p.retry.AttemptTimeout = time.Second
 	txns := make([]string, 100)
 	errs := make([]error, 100)
 
@@ -379,6 +380,7 @@ func TestPay_DifferentKeysInParallel(t *testing.T) {
 	checkNoLeak(t)
 	b := &fakeBank{delay: always(50 * time.Millisecond)}
 	p := newTestProcessor(b, 10)
+	p.retry.AttemptTimeout = time.Second
 
 	begin := time.Now()
 	runWithin(t, 3*time.Second, func() {
