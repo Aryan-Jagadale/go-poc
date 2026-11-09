@@ -30,7 +30,7 @@ Always use `-race`. A concurrency bug can pass ten runs and crash on the elevent
 | 5 | Graceful shutdown | [`week5`](drills/week5) | ✅ done |
 | 6 | Pipelines: fan-out, fan-in, cancellation | [`week6`](drills/week6) | ✅ done |
 | 7 | Singleflight cache | [`week7`](drills/week7) | ✅ done |
-| 8 | Payment processor (capstone) | `week8` | ⏳ next |
+| 8 | Payment processor (capstone) | [`week8`](drills/week8) | ✅ done |
 
 ## Channel cheat sheet
 
@@ -150,6 +150,34 @@ Parse a settlement file (`ACC1,25050` means account ACC1, ₹250.50) through sta
 
 > **Interview line:** "Keep a map of in-flight calls under a mutex. The first caller loads; the rest wait on a done channel that's closed after the result is saved. The cache remembers results, singleflight only deduplicates loads in progress."
 
+## Drill 8: payment processor (capstone)
+
+A customer double-clicks "Pay ₹499", the app retries, and the bank sometimes hangs. Charge each payment exactly once. Every request carries an `IdemKey` that stays the same across retries of the same payment.
+
+**Stage 1, `PayNaive`: 50 clicks, 50 charges.** Look up the key, charge the bank, save the ID. The lookup and the save are each locked, but the slow bank call sits between them, so every click checks during that gap, sees "not paid", and charges. It's check-then-act again.
+
+**Stage 2, `chargeWithRetry`.**
+- Each try gets its own child context: `context.WithTimeout(ctx, AttemptTimeout)`. Call `cancel()` right after the try, not with `defer`, which would pile up until the loop ends.
+- After a failed try, check the **caller's** `ctx.Err()` first. A child ends when its parent does, so "my try was slow" and "the caller left" both return `DeadlineExceeded`. Only `ctx.Err()` tells them apart.
+- Retry only `ErrTransient` and a try's own timeout. A decline is final.
+- Wait between tries with `select` on `time.After(wait)` versus `ctx.Done()`. `time.Sleep` can't hear the caller leave. Double the wait each time, and don't wait after the last try.
+
+**Stage 3, `Pay` + `process`.**
+- **Reserve the key under the lock.** The first caller adds a `payment` with an open `done` channel in the same locked section where it found the key missing. The next caller already finds it.
+- **The worker owns the charge.** `Pay` starts `go p.process(...)`, and *every* caller, the first one included, waits on `pay.done` versus its own `ctx.Done()`. The charge runs on `p.ctx`, so a caller timing out stops waiting but never cancels a charge the bank may already have taken.
+- **A buffered channel is a semaphore.** `sem <- struct{}{}` takes one of `MaxInFlight` slots (it blocks when all are taken) and `<-sem` gives it back. That's `p-limit` in JS.
+- Remember successes and declines. Delete other failures **before** `close(done)`, so the next click retries.
+- `close(done)` wakes every waiter, and later callers too. A send would wake only one.
+- Wait on **your own** payment's `done`, never on `p.wg`: `wg` counts every payment in the processor, so order-1 would wait for a stranger's slow order-2.
+
+**Stage 4, `Shutdown`.** Drill 5's shape.
+- `closed = true` locks the front door: new payments get `ErrClosed`. `p.cancel()` tells the kitchen to stop cooking. They're different switches.
+- `wg.Add(1)` goes inside the same lock as the `closed` check. Otherwise Shutdown can set `closed`, see a counter of 0 in the gap, and exit while a charge is starting.
+- A helper goroutine turns `wg.Wait()` into `close(done)`. Then `select`: `done` returns `nil`, and the deadline does `p.cancel()`, then `<-done`, then returns `ctx.Err()`.
+- `cancel()` is a safe-to-repeat `close` of `ctx.Done()` that also says why (`ctx.Err()`) and reaches every child context. It only asks. Goroutines stop themselves, and only if they're listening.
+
+> **Interview line:** "Idempotency keys map to in-flight or finished payments under a mutex, so the first caller reserves the key and starts a worker, and everyone waits on that payment's done channel or their own context. The worker charges on the processor's context with per-try timeouts and backoff, a semaphore caps concurrent charges, and shutdown rejects new work, waits, and on deadline cancels and still waits."
+
 ---
 
 ## Go gotchas from these drills
@@ -165,6 +193,11 @@ Parse a settlement file (`ACC1,25050` means account ACC1, ₹250.50) through sta
 | `wg.Done()` after an early `return` | skipped, so `Wait` hangs | `defer wg.Done()` as the first line |
 | `defer close(out)` in each fan-in worker | the first to finish closes it, the rest panic | one closer after `wg.Wait()` |
 | `defer mu.Unlock()` in a function that then waits | every other caller waits too | unlock by hand before the slow part |
+| `!errors.Is(err, A) \|\| !errors.Is(err, B)` | always true, so nothing was ever retried | "neither A nor B" is `!A && !B` |
+| `select` on `actx.Done()` after `cancel()` | already closed, so it fired in 0ms and stopped every retry | wait on the caller's `ctx` between tries |
+| `select` with `default` after `wg.Wait()` | never waits, and the deadline is checked only after the work is done | helper goroutine closes `done`; `select` on it |
+| `wg.Wait()` to wait for one result | waited for every payment in the processor, then panicked under load | wait on that item's own `done` channel |
+| `cancel()` at the start of Shutdown | killed accepted charges instead of letting them finish | cancel only when the deadline wins, then still wait |
 | "it passed when I ran it" | concurrency bugs depend on timing | run with `-race`, and stress-test |
 
 ## Rules worth remembering
@@ -186,3 +219,4 @@ Step-through diagrams made while learning (private links, so they open only for 
 - Drill 5, graceful shutdown: https://claude.ai/artifact/GcUoEpB2QakrAwhZoMtKB8
 - Drill 6, pipelines: https://claude.ai/artifact/RMJfxvLknuZbSmM91RqiDp
 - Drill 7, singleflight cache: https://claude.ai/artifact/KgZQn13dgRfSdEJsurQ1cr
+- Drill 8, payment processor: https://claude.ai/artifact/7vLM4QJEB7HCQXZrq9pmVy
