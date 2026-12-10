@@ -30,6 +30,40 @@ fmt.Sprintf("txn-%d", 2)   // "txn-2" ✅
 strconv.Itoa(2)            // "2" ✅
 ```
 
+### 1.3b Map lookups never fail: use comma-ok (forgot in drill 6)
+- A missing key returns the **zero value**, not an error and not nil:
+  `m.items["Z"]` gives `Item{"", 0, 0}`.
+- A **struct can never be `nil`** (only pointers, maps, slices, interfaces,
+  channels and funcs can). `item == nil` is a **compile error**.
+- To ask "was it there?", use the comma-ok form, which is one lookup:
+  ```go
+  item, ok := m.items[code]
+  if !ok { return ErrUnknownItem }
+  ```
+- It's the same shape as a type assertion (`s, ok := v.(string)`) and a
+  channel receive (`v, ok := <-ch`).
+
+### 1.3c "Which state am I in?" Comma-ok type assertion (drill 6)
+```go
+if _, ok := m.state.(*soldOutState); ok {
+	m.state = &idleState{}
+}
+```
+| Piece | Meaning |
+|---|---|
+| `m.state.(*soldOutState)` | **type assertion**: "is the thing inside the `m.state` interface box a `*soldOutState`?" |
+| `*soldOutState` (with `*`) | must match **exactly** what you stored. `&soldOutState{}` is stored, so assert `*soldOutState`. `soldOutState` and `*soldOutState` are **different types**. |
+| `_, ok :=` | comma-ok: the 1st value is the state itself (unused, so `_`); `ok` is true or false. **No panic** on mismatch. |
+| `; ok {` | run the block **only if** it matched |
+
+In English: *"If the current card is the SOLD OUT card, swap it for IDLE.
+Otherwise, leave it alone."*
+- Without comma-ok (`s := m.state.(*soldOutState)`) it **panics** on a mismatch.
+- Drill 6 mistakes: first I put the state change in the **unknown-item
+  error path** (a failed Restock changed state and trapped a customer's
+  money), then made it **unconditional** (has_money → idle trapped ₹10). It
+  must be **after success** and **conditional**.
+
 ### 1.4 `_test.go` files only exist during `go test`
 - Anything declared in `fake_test.go` is **invisible** to `go build` and
   `main.go`.
@@ -162,6 +196,37 @@ strconv.Itoa(2)            // "2" ✅
 
 ---
 
+## 6b. State pattern (drill 6)
+
+- **The context remembers which state it's in; the state decides what a
+  button does.** One method per action; one empty struct per state.
+- **State methods take `m *Machine`.** I first left it out (drill 6). An
+  empty rule card can't touch the balance or swap the state unless it's
+  handed the machine. It's a pointer, so changes hit the real machine.
+- **Data lives in the context** (`balance`, `items`); states are `struct{}`.
+- `select` is a **Go keyword**, so name the method `selectItem`.
+- **A failed action changes nothing:** return the error and leave the
+  state alone.
+  - One item at Qty 0 must NOT make the machine sold_out (that trapped ₹20).
+  - A no-op Cancel returns `0, ErrNoMoney`, not `0, nil` ("success with
+    zero" lies to the caller).
+  - The Restock state switch goes **after success** and is **conditional**
+    (only from sold_out).
+- **One shared rule goes in one helper** (`settle()`). An idle/sold_out
+  if/else copied 3 times means the next rule change gets missed in one spot.
+- **The trade-off:** new **state** = cheap (1 new struct, 0 existing edits);
+  new **action** = expensive (every state gets a method). A switch is the
+  opposite. Pick based on which changes more often.
+- **State methods run under the lock, so no slow I/O inside them.** For a
+  2s card charge: lock, reserve (Qty--, `card_processing` state), unlock;
+  charge; lock, success → `settle()`, failure → Qty++ then `settle()`,
+  unlock.
+- `balance` here = **the customer's** inserted money (the coin tray), not
+  the machine's earnings. Change = what's left of it after the price;
+  **save it to a local before zeroing.**
+
+---
+
 ## 7. Context and timeouts (drill 4)
 
 - `context.Background()` **never ends**. Passing it to something that waits
@@ -196,6 +261,35 @@ strconv.Itoa(2)            // "2" ✅
 - **Check-then-act race:** two goroutines both see "not done" and both act.
   Fix: under the lock, **mark "in progress" before unlocking**; latecomers
   wait.
+- **A logic race is invisible to `-race`.** Locking each line separately
+  (lock, check, unlock … lock, act, unlock) lets 2 buyers both pass the check
+  with `stock = 1`, so `stock` ends at -1. The check and the act go under
+  **one** lock.
+- **Reserve, then do slow work, then release on failure** (like a cinema
+  seat hold). Under the lock: check and `stock--`. Without the lock:
+  `Charge`. On failure: lock, `stock++`, unlock.
+  - Charging first and decrementing later (via a channel or anything else)
+    still oversells; a channel changes the transport, not the **order of
+    decisions**.
+  - ⚠ Terms: this is a **reservation**, not "pessimistic locking".
+    Pessimistic locking means holding the lock for the whole operation,
+    which is the slow version.
+- **Deadlock: name the exact locks.** "A holds `machine.mu`, waits for
+  `wallet.mu`; B holds `wallet.mu`, waits for `machine.mu`: a cycle." Not
+  "Buy waits for Refund". Fix: **always lock in the same order**; for many
+  objects of one type, sort by ID.
+- **A context is only a signal.** After the timeout, `ctx.Done()` closes,
+  but nothing stops unless your code **listens** (`select` with
+  `case <-ctx.Done(): return ctx.Err()`). Otherwise it's a fire alarm
+  heard through headphones.
+- **Closing twice panics**, and so does sending on a closed channel. Only
+  the owner or sender closes. To make it safe to call twice: `sync.Once`, or
+  a flag **under the mutex** (an unlocked flag is check-then-act again).
+- **`wg.Add(1)` goes under the same lock as the `closed` check** (forgot
+  this in the revision, 2026-12-09). Otherwise: A sees `closed = false`,
+  pauses; Shutdown sets closed, `wg.Wait()` sees 0 and returns, powers off;
+  A then `Add`s and runs on a dead motor. **It's Q1's check-then-act in a
+  WaitGroup costume.**
 - `close(ch)` wakes **every** waiter (broadcast); `ch <- x` wakes one.
 - Writes made before `close(done)` are visible to anyone after `<-done`.
 - Holding a lock across I/O serialises the whole service: at 200ms per call,
